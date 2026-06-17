@@ -1,4 +1,23 @@
-*.pyc
+# Local environment (may contain HF tokens / machine-specific paths)
+source_env.sh
+
+# Model weights and caches
+models/*
+!models/README.md
+.cache/
+*.safetensors
+*.ckpt
+*.pth
+*.pt
+*.bin
+
+# Generated outputs
+output/
+
+# Direction download logs
+direction/*.log
+direction/download_nohup.log
+direction/download_missing_nohup.log
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

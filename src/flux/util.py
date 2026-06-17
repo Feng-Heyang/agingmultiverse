@@ -118,21 +118,26 @@ def load_flow_model(name: str, device: str | torch.device = "cuda", hf_download:
         model = Flux(configs[name].params).to(torch.bfloat16)
 
     if ckpt_path is not None:
-        print("Loading checkpoint")
-        # load_sft doesn't support torch.device
-        sd = load_sft(ckpt_path, device=str(device))
+        print(f"Loading checkpoint from {ckpt_path} (CPU, ~23GB) ...", flush=True)
+        # Load to CPU first: direct CUDA mmap of 23GB safetensors can hang for hours.
+        sd = load_sft(ckpt_path, device="cpu")
+        print("Checkpoint tensors loaded to CPU", flush=True)
         missing, unexpected = model.load_state_dict(sd, strict=False, assign=True)
         print_load_warning(missing, unexpected)
-    return model
+        del sd
+    return model.to(device)
 
 
 def load_t5(device: str | torch.device = "cuda", max_length: int = 512) -> HFEmbedder:
     # max length 64, 128, 256 and 512 should work (if your sequence is short enough)
-    return HFEmbedder("google/t5-v1_1-xxl", max_length=max_length, is_clip=False, torch_dtype=torch.bfloat16).to(device)
+    # Encoder-only repo (~9.5GB) instead of full google/t5-v1_1-xxl (~44.5GB)
+    t5_path = os.getenv("T5_PATH", "city96/t5-v1_1-xxl-encoder-bf16")
+    return HFEmbedder(t5_path, max_length=max_length, is_clip=False, torch_dtype=torch.bfloat16).to(device)
 
 
 def load_clip(device: str | torch.device = "cuda") -> HFEmbedder:
-    return HFEmbedder("openai/clip-vit-large-patch14", max_length=77, is_clip=True, torch_dtype=torch.bfloat16).to(device)
+    clip_path = os.getenv("CLIP_PATH", "openai/clip-vit-large-patch14")
+    return HFEmbedder(clip_path, max_length=77, is_clip=True, torch_dtype=torch.bfloat16).to(device)
 
 
 def load_ae(name: str, device: str | torch.device = "cuda", hf_download: bool = True) -> AutoEncoder:
@@ -151,10 +156,11 @@ def load_ae(name: str, device: str | torch.device = "cuda", hf_download: bool = 
         ae = AutoEncoder(configs[name].ae_params)
 
     if ckpt_path is not None:
-        sd = load_sft(ckpt_path, device=str(device))
+        sd = load_sft(ckpt_path, device="cpu")
         missing, unexpected = ae.load_state_dict(sd, strict=False, assign=True)
         print_load_warning(missing, unexpected)
-    return ae
+        del sd
+    return ae.to(device)
 
 
 class WatermarkEmbedder:

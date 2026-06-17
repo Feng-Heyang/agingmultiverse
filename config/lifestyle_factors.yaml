@@ -1,0 +1,70 @@
+# 面部老化加速指数论域 [0, 100]
+# 云参数由标准云公式计算: Ex=(Cmax+Cmin)/2, En=(Cmax-Cmin)/6, He=0.1*En
+# 公式来源: Li et al. Environ. Res. Lett. 2018, PMC6170556
+# RR/OR 来源见各 lifestyle 的 literature 字段
+
+meta:
+  universe: [0, 100]
+  he_k: 0.1
+  ref_ex: 57.5  # 重度吸烟 Ex，用于 edit_weight 归一化
+  ref_he: 0.42
+  ref_en: 4.17
+
+lifestyles:
+  baseline_healthy:
+    label: "健康对照"
+    label_en: "Healthy baseline"
+    literature: "Non-smoker + sun<2h/day, RR~1.0 (PMC1615259 context)"
+    rr: 1.0
+    cmin: 0
+    cmax: 15
+    prompt_keywords: "natural moderate wrinkles, even skin tone, healthy complexion"
+
+  exercise_regular:
+    label: "规律运动"
+    label_en: "Regular exercise"
+    literature: "Conservative RR~0.85 vs healthy baseline"
+    rr: 0.85
+    cmin: 0
+    cmax: 10
+    prompt_keywords: "firm skin, healthy glow, fewer fine lines, good complexion"
+
+  smoking_light:
+    label: "轻度吸烟"
+    label_en: "Light smoking"
+    literature: "1-10 pack-years (PMC6715121)"
+    rr: 1.8
+    cmin: 20
+    cmax: 35
+    prompt_keywords: "early fine lines around mouth, slightly dull skin"
+
+  smoking_heavy:
+    label: "重度吸烟"
+    label_en: "Heavy smoking"
+    literature: "Current smoker vs wrinkles OR=3.21 (Nature SR 2021)"
+    rr: 3.21
+    cmin: 45
+    cmax: 70
+    prompt_keywords: "deep wrinkles around eyes and mouth, dull grayish skin, visible lip lines"
+
+  sun_exposure:
+    label: "长期日晒"
+    label_en: "Chronic sun exposure"
+    literature: "Sun >2h/day OR=2.65 (PubMed 11499540)"
+    rr: 2.65
+    cmin: 35
+    cmax: 55
+    prompt_keywords: "sun spots, uneven pigmentation, leathery texture, crow's feet"
+
+  smoking_sun_combined:
+    label: "吸烟+日晒叠加"
+    label_en: "Smoking + sun combined"
+    literature: "35 pack-years + >2h sun, RR=11.4 (PubMed 11499540)"
+    rr: 11.4
+    cmin: 75
+    cmax: 95
+    prompt_keywords: "severe deep wrinkles, mottled pigmentation, sagging jawline, weathered skin"
+
+prompt_template: >-
+  A photo of person at {age} years old with {prompt_keywords},
+  front-facing portrait, natural lighting, high quality.

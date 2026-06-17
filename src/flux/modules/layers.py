@@ -9,6 +9,28 @@ from flux.math import attention, rope
 
 import os
 
+from direction_cache import get_direction_tensor
+
+
+def _store_feature(info: dict, name: str, tensor: Tensor) -> None:
+    if info.get("feature_on_cpu", True):
+        info["feature"][name] = tensor.detach().cpu()
+    else:
+        info["feature"][name] = tensor.detach()
+
+
+def _load_feature(info: dict, name: str, device: torch.device) -> Tensor:
+    tensor = info["feature"][name]
+    return tensor if tensor.device == device else tensor.to(device, non_blocking=True)
+
+
+def _sar_params(info: dict) -> tuple[float, float]:
+    """Age-based or cloud-model overrides for SAR injection."""
+    age_base = (info["target_age"] - info["input_age"]) / (info["age_high"] - info["age_low"])
+    edit_weight = info.get("edit_weight", age_base)
+    guidance_strength = info.get("guidance_strength", 0.5)
+    return edit_weight, guidance_strength
+
 
 class EmbedND(nn.Module):
     def __init__(self, dim: int, theta: int, axes_dim: list[int]):
@@ -205,28 +227,29 @@ class DoubleStreamBlock(nn.Module):
             feature_name_k = feature_name_v.replace('_V', '_K')
             
             if info['inverse']:
-                # During inversion, store the original K, V in memory buffer
-                info['feature'][feature_name_v] = v.cpu()
-                info['feature'][feature_name_k] = k.cpu()
+                _store_feature(info, feature_name_v, v)
+                _store_feature(info, feature_name_k, k)
             else:
                 # --- Apply Edits ---
-                v_inversion = info['feature'][feature_name_v].cuda() # Load V from buffer
-                k_inversion = info['feature'][feature_name_k].cuda() # Load K from buffer
+                v_inversion = _load_feature(info, feature_name_v, v.device)
+                k_inversion = _load_feature(info, feature_name_k, k.device)
 
-                edit_weight = (info['target_age'] - info['input_age']) / (info['age_high'] - info['age_low'])
-                guidance_strength = 0.5  # Adjust this value to control identity-vs-edit balance
+                edit_weight, guidance_strength = _sar_params(info)
+                direction_cache = info.get('direction_cache')
 
-                # Load and apply precomputed aging directions
                 if info['direction_path']:
                     v_ref_path = os.path.join(info['direction_path'], feature_name_v + '.pth')
                     k_ref_path = os.path.join(info['direction_path'], feature_name_k + '.pth')
 
-                    if os.path.exists(v_ref_path) and os.path.exists(k_ref_path):
-                        v_ref = torch.load(v_ref_path, weights_only=True).cuda().to(torch.bfloat16)
-                        k_ref = torch.load(k_ref_path, weights_only=True).cuda().to(torch.bfloat16)
+                    if direction_cache is not None:
+                        k_ref = get_direction_tensor(direction_cache, k_ref_path, k_inversion.device)
+                    elif os.path.exists(v_ref_path) and os.path.exists(k_ref_path):
+                        k_ref = torch.load(k_ref_path, weights_only=True).to(k_inversion.device).to(torch.bfloat16)
+                    else:
+                        k_ref = None
 
-                    # --- Apply Simulated Aging Regularization ---
-                    k_inversion = k_inversion + edit_weight * k_ref
+                    if k_ref is not None:
+                        k_inversion = k_inversion + edit_weight * k_ref
 
                 # --- Apply K modulation ---
                 k_cross_attn = torch.matmul(k, k_inversion.transpose(-1, -2)) / math.sqrt(k.shape[-1])
@@ -234,8 +257,16 @@ class DoubleStreamBlock(nn.Module):
                 k = k + guidance_strength * torch.matmul(k_cross_attn, k_inversion)
 
                 if info['direction_path']:
-                    # --- Apply Simulated Aging Regularization ---
-                    v_inversion = v_inversion + edit_weight * v_ref
+                    v_ref_path = os.path.join(info['direction_path'], feature_name_v + '.pth')
+                    k_ref_path = os.path.join(info['direction_path'], feature_name_k + '.pth')
+                    if direction_cache is not None:
+                        v_ref = get_direction_tensor(direction_cache, v_ref_path, v_inversion.device)
+                    elif os.path.exists(v_ref_path) and os.path.exists(k_ref_path):
+                        v_ref = torch.load(v_ref_path, weights_only=True).to(v_inversion.device).to(torch.bfloat16)
+                    else:
+                        v_ref = None
+                    if v_ref is not None:
+                        v_inversion = v_inversion + edit_weight * v_ref
 
                 # --- Apply V projection ---
                 v_inversion[:, :, :512, :] = 0.0
@@ -324,28 +355,29 @@ class SingleStreamBlock(nn.Module):
             feature_name_k = feature_name_v.replace('_V', '_K')
             
             if info['inverse']:
-                # During inversion, store the original K, V in memory buffer
-                info['feature'][feature_name_v] = v.cpu()
-                info['feature'][feature_name_k] = k.cpu()
+                _store_feature(info, feature_name_v, v)
+                _store_feature(info, feature_name_k, k)
             else:
                 # --- Apply Edits ---
-                v_inversion = info['feature'][feature_name_v].cuda() # Load V from buffer
-                k_inversion = info['feature'][feature_name_k].cuda() # Load K from buffer
+                v_inversion = _load_feature(info, feature_name_v, v.device)
+                k_inversion = _load_feature(info, feature_name_k, k.device)
 
-                edit_weight = (info['target_age'] - info['input_age']) / (info['age_high'] - info['age_low'])
-                guidance_strength = 0.5  # Adjust this value to control identity-vs-edit balance
+                edit_weight, guidance_strength = _sar_params(info)
+                direction_cache = info.get('direction_cache')
 
-                # Load and apply precomputed aging directions
                 if info['direction_path']:
                     v_ref_path = os.path.join(info['direction_path'], feature_name_v + '.pth')
                     k_ref_path = os.path.join(info['direction_path'], feature_name_k + '.pth')
 
-                    if os.path.exists(v_ref_path) and os.path.exists(k_ref_path):
-                        v_ref = torch.load(v_ref_path, weights_only=True).cuda().to(torch.bfloat16)
-                        k_ref = torch.load(k_ref_path, weights_only=True).cuda().to(torch.bfloat16)
+                    if direction_cache is not None:
+                        k_ref = get_direction_tensor(direction_cache, k_ref_path, k_inversion.device)
+                    elif os.path.exists(v_ref_path) and os.path.exists(k_ref_path):
+                        k_ref = torch.load(k_ref_path, weights_only=True).to(k_inversion.device).to(torch.bfloat16)
+                    else:
+                        k_ref = None
 
-                    # --- Apply Simulated Aging Regularization ---
-                    k_inversion = k_inversion + edit_weight * k_ref
+                    if k_ref is not None:
+                        k_inversion = k_inversion + edit_weight * k_ref
                 
                 # --- Apply K modulation ---
                 k_cross_attn = torch.matmul(k, k_inversion.transpose(-1, -2)) / math.sqrt(k.shape[-1])
@@ -353,9 +385,17 @@ class SingleStreamBlock(nn.Module):
                 k = k + guidance_strength * torch.matmul(k_cross_attn, k_inversion)
 
                 if info['direction_path']:
-                    # --- Apply Simulated Aging Regularization ---
-                    v_inversion = v_inversion + edit_weight * v_ref
-                
+                    v_ref_path = os.path.join(info['direction_path'], feature_name_v + '.pth')
+                    k_ref_path = os.path.join(info['direction_path'], feature_name_k + '.pth')
+                    if direction_cache is not None:
+                        v_ref = get_direction_tensor(direction_cache, v_ref_path, v_inversion.device)
+                    elif os.path.exists(v_ref_path) and os.path.exists(k_ref_path):
+                        v_ref = torch.load(v_ref_path, weights_only=True).to(v_inversion.device).to(torch.bfloat16)
+                    else:
+                        v_ref = None
+                    if v_ref is not None:
+                        v_inversion = v_inversion + edit_weight * v_ref
+
                 # --- Apply V projection ---
                 v_inversion[:, :, :512, :] = 0.0
                 dot_product = (v_inversion * v).sum(dim=-1, keepdim=True)

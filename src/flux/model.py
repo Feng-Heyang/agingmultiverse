@@ -101,7 +101,6 @@ class Flux(nn.Module):
         ids = torch.cat((txt_ids, img_ids), dim=1)
         pe = self.pe_embedder(ids)
 
-
         cnt_double = 0
         info['type'] = 'double'
         for block in self.double_blocks:
@@ -118,6 +117,5 @@ class Flux(nn.Module):
             cnt_single += 1
 
         img = img[:, txt.shape[1] :, ...]
-
         img = self.final_layer(img, vec)  # (N, T, patch_size ** 2 * out_channels)
         return img, info

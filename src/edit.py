@@ -18,6 +18,9 @@ import numpy as np
 import os
 import math
 
+from cloud.lifestyle import resolve_lifestyle_run, save_run_manifest
+from gpu_memory import move_prepare_tensors, release_cuda, stash_prepare_tensors
+
 NSFW_THRESHOLD = 0.85
 
 @dataclass
@@ -78,8 +81,25 @@ def main(
     input_age = args.input_age
     target_age = args.target_age
 
+    cloud_run = None
+    if args.lifestyle:
+        cloud_run = resolve_lifestyle_run(
+            lifestyle_key=args.lifestyle,
+            target_age=target_age,
+            input_age=input_age,
+            droplet_index=args.droplet_index,
+            config_path=args.cloud_config,
+            seed=args.seed if args.seed is not None else 42,
+        )
+        target_prompt = cloud_run["target_prompt"]
+        args.inject = cloud_run["inject_step"]
+        print(f"[Cloud] {cloud_run['label']} | Ex={cloud_run['cloud']['Ex']:.2f} "
+              f"En={cloud_run['cloud']['En']:.2f} He={cloud_run['cloud']['He']:.2f}")
+        print(f"[Cloud] edit_weight={cloud_run['edit_weight']:.3f} "
+              f"guidance_strength={cloud_run['guidance_strength']:.3f} inject={cloud_run['inject_step']}")
+        print(f"[Cloud] literature: {cloud_run['literature']}")
 
-    nsfw_classifier = pipeline("image-classification", model="Falconsai/nsfw_image_detection", device=device)
+    nsfw_classifier = pipeline("image-classification", model="Falconsai/nsfw_image_detection", device=-1)
 
     if name not in configs:
         available = ", ".join(configs.keys())
@@ -89,8 +109,8 @@ def main(
     if num_steps is None:
         num_steps = 4 if name == "flux-schnell" else 25
 
-    t5 = load_t5(torch_device, max_length=256 if name == "flux-schnell" else 512)
-    clip = load_clip(torch_device)
+    t5 = load_t5("cpu" if offload else torch_device, max_length=256 if name == "flux-schnell" else 512)
+    clip = load_clip("cpu" if offload else torch_device)
     model = load_flow_model(name, device="cpu" if offload else torch_device)
     ae = load_ae(name, device="cpu" if offload else torch_device)
 
@@ -101,8 +121,8 @@ def main(
     
     # New image loading and resizing logic
     init_image_pil = Image.open(args.source_img_dir).convert('RGB')
-    fixed_size = 1024  # Define the target size for both width and height
-    init_image_pil = init_image_pil.resize((fixed_size, fixed_size), Image.Resampling.LANCZOS)
+    image_size = getattr(args, "image_size", 1024)
+    init_image_pil = init_image_pil.resize((image_size, image_size), Image.Resampling.LANCZOS)
     init_image = np.array(init_image_pil) # HWC numpy array
 
     # After resizing, init_image.shape is (fixed_size, fixed_size, 3)
@@ -119,9 +139,14 @@ def main(
     info['inject_step'] = args.inject
     info['input_age'] = input_age
     info['direction_path'] = args.direction_path
+    info['direction_cache'] = {}
     info['target_age'] = args.target_age
     info['age_low'] = 30
     info['age_high'] = 70
+    info['feature_on_cpu'] = True
+    if cloud_run:
+        info['edit_weight'] = cloud_run['edit_weight']
+        info['guidance_strength'] = cloud_run['guidance_strength']
     print(f"Target prompt: {target_prompt}")
 
     rng = torch.Generator(device="cpu")
@@ -146,8 +171,8 @@ def main(
 
         opts.seed = None
         if offload:
-            ae = ae.cpu()
-            torch.cuda.empty_cache()
+            ae.encoder.cpu()
+            release_cuda()
             t5, clip = t5.to(torch_device), clip.to(torch_device)
 
         
@@ -155,28 +180,35 @@ def main(
             os.mkdir(args.feature_path)
 
         inp = prepare(t5, clip, init_image, prompt=opts.source_prompt)
+        stash_prepare_tensors(inp)
         inp_target = prepare(t5, clip, init_image, prompt=opts.target_prompt)
+        stash_prepare_tensors(inp_target)
         timesteps = get_schedule(opts.num_steps, inp["img"].shape[1], shift=(name != "flux-schnell"))
 
         # offload TEs to CPU, load model to gpu
         if offload:
             t5, clip = t5.cpu(), clip.cpu()
-            torch.cuda.empty_cache()
+            release_cuda()
             model = model.to(torch_device)
 
+        move_prepare_tensors(inp, torch_device)
         # inversion initial noise
         z, info = denoise(model, **inp, timesteps=timesteps, guidance=1, inverse=True, info=info)
+        stash_prepare_tensors(inp)
         
         inp_target["img"] = z
+        move_prepare_tensors(inp_target, torch_device)
 
         timesteps = get_schedule(opts.num_steps, inp_target["img"].shape[1], shift=(name != "flux-schnell"))
 
         # denoise initial noise
         x, _ = denoise(model, **inp_target, timesteps=timesteps, guidance=guidance, inverse=False, info=info)
+        info["feature"].clear()
+        release_cuda()
         
         if offload:
             model.cpu()
-            torch.cuda.empty_cache()
+            release_cuda()
             ae.decoder.to(x.device)
 
         # decode latents to pixel space
@@ -184,7 +216,14 @@ def main(
 
         for x in batch_x:
             x = x.unsqueeze(0)
-            output_name = os.path.join(output_dir, f"img_{target_age}.jpg")
+            if cloud_run:
+                out_name = (
+                    f"{cloud_run['lifestyle_key']}_d{cloud_run['droplet_index']}_"
+                    f"age{target_age}.jpg"
+                )
+            else:
+                out_name = f"img_{target_age}.jpg"
+            output_name = os.path.join(output_dir, out_name)
             
             if not os.path.exists(output_dir):
                 os.makedirs(output_dir)
@@ -212,6 +251,23 @@ def main(
                 if add_sampling_metadata:
                     exif_data[ExifTags.Base.ImageDescription] = source_prompt
                 img.save(output_name)
+                if cloud_run:
+                    import json
+                    cloud_run["output_image"] = output_name
+                    manifest_path = os.path.join(output_dir, "manifest.json")
+                    manifest = []
+                    if os.path.exists(manifest_path):
+                        with open(manifest_path, encoding="utf-8") as mf:
+                            manifest = json.load(mf)
+                    manifest = [
+                        m for m in manifest
+                        if not (
+                            m.get("lifestyle_key") == cloud_run["lifestyle_key"]
+                            and m.get("droplet_index") == cloud_run["droplet_index"]
+                        )
+                    ]
+                    manifest.append(cloud_run)
+                    save_run_manifest(manifest, manifest_path)
             else:
                 print("Your generated image may contain NSFW content.")
 
@@ -232,7 +288,7 @@ if __name__ == "__main__":
                         help='The path of the source image')
     parser.add_argument('--source_prompt', type=str,
                         help='describe the content of the source image (or leaves it as null)')
-    parser.add_argument('--target_prompt', type=str,
+    parser.add_argument('--target_prompt', type=str, default=None,
                         help='describe the requirement of editing')
     parser.add_argument('--target_age', type=int, default=70,
                         help='target age of editing')
@@ -247,14 +303,26 @@ if __name__ == "__main__":
     parser.add_argument('--output_dir', default='output', type=str,
                         help='the path of the edited image')
     parser.add_argument('--offload', action='store_true', help='set it to True if the memory of GPU is not enough')
+    parser.add_argument('--image_size', type=int, default=1024,
+                        help='input/output square resolution (768 or 512 if VRAM is tight)')
     parser.add_argument('--input_age', type=int, default=30,
                         help='the input age of the source image')
     parser.add_argument('--direction_path', type=str, required=True,
                         help='the path to the directory containing precomputed aging direction features')
     parser.add_argument('--save_feature', action='store_true', default=False, 
                         help='Enable feature extraction and saving')
+    parser.add_argument('--lifestyle', type=str, default=None,
+                        help='Lifestyle key from config/lifestyle_factors.yaml')
+    parser.add_argument('--cloud_config', type=str, default=None,
+                        help='Path to lifestyle cloud YAML config')
+    parser.add_argument('--droplet_index', type=int, default=0,
+                        help='Cloud droplet index for multiverse branch sampling')
+    parser.add_argument('--seed', type=int, default=None,
+                        help='Random seed for cloud droplet sampling')
 
     args = parser.parse_args()
+    if not args.lifestyle and not args.target_prompt:
+        parser.error("--target_prompt is required when --lifestyle is not set")
 
     main(args)
 
